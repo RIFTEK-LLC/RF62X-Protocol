@@ -37,13 +37,6 @@ typedef int SOCKET;
 
 
 
-typedef struct
-{
-    char* key;
-    char* value;
-}RF62X_channel_init_param_t;
-
-
 char *RF62X_channel_version()
 {
     char* version = "2.3.3";
@@ -205,75 +198,46 @@ void *read_thread_func (void *args) {
 
 uint8_t RF62X_channel_init(RF62X_channel_t* channel, char *init_string)
 {
-
     if (channel == NULL)
         return FALSE;
 
-    // Preparation RF62X_channel_t for initialization
     memset(channel, 0, sizeof (RF62X_channel_t));
-    channel->output_packet_data = NULL;
-    channel->thread_stop_flag = FALSE;
+    if (init_string == NULL || *init_string == '\0')
+        return FALSE;
 
-    pthread_mutex_init(&channel->instance_mutex, NULL);
-    pthread_mutex_init(&channel->output_udpport_mutex, NULL);
-    pthread_mutex_init(&channel->global_mutex, NULL);
-
-
-    // Lock global mutex to prevent access from multiple threads.
-    pthread_mutex_lock(&channel->global_mutex);
-
-    // Read init_string and Set params to variabes.
-    if (strlen(init_string) > 0)
+    // Parse option pairs before acquiring channel resources.
+    size_t options_size = strlen(init_string) + 1;
+    char* options = malloc(options_size);
+    if (options == NULL)
+        return FALSE;
+    memcpy(options, init_string, options_size);
+    char* key = strtok(options, " ");
+    while (key != NULL)
     {
-        // Parse parameters.
-        int _str_len = strlen(init_string) + 1;
-        char* _init_string = calloc(_str_len, sizeof(char));
-
-        memcpy(_init_string, init_string, _str_len);
-
-        char *token;
-        int param_count = 0;
-        token = strtok(_init_string, "--");
-        while (token != NULL)
+        char* value = strtok(NULL, " ");
+        if (strncmp(key, "--", 2) != 0 || value == NULL || strncmp(value, "--", 2) == 0)
         {
-            param_count++;
-            token=strtok(NULL,"--");
+            free(options);
+            return FALSE;
         }
-
-        RF62X_channel_init_param_t* params = calloc(param_count, sizeof (RF62X_channel_init_param_t));
-
-        memcpy(_init_string, init_string, _str_len);
-        token = strtok(_init_string, " "); int token_len = 0;
-        for (int i = 0; i < param_count; i++)
-        {
-            token_len = strlen(token) + 1;
-            params[i].key = calloc(token_len, sizeof (char));
-            memcpy(params[i].key, token, token_len);
-
-            token = strtok(NULL, " "); token_len = strlen(token) + 1;
-            params[i].value = calloc(token_len, sizeof (char));
-            memcpy(params[i].value, token, token_len);
-
-            token = strtok(NULL, " ");
-        }
-
-        // Set params to variabes.
-        for(int i = 0; i < param_count; i++)
-        {
-            RF62X_channel_opt_set(channel, params[i].key, params[i].value);
-            free(params[i].key); params[i].key = NULL;
-            free(params[i].value); params[i].value = NULL;
-        }
-
-        free(_init_string);
-        free(params);
-
+        RF62X_channel_opt_set(channel, key, value);
+        key = strtok(NULL, " ");
     }
+    free(options);
+
+    if (pthread_mutex_init(&channel->instance_mutex, NULL) != 0)
+        return FALSE;
+    if (pthread_mutex_init(&channel->output_udpport_mutex, NULL) != 0)
+        goto destroy_instance;
+    if (pthread_mutex_init(&channel->global_mutex, NULL) != 0)
+        goto destroy_output;
+    if (pthread_mutex_lock(&channel->global_mutex) != 0)
+        goto destroy_global;
 
     // UDP Port initialization
     if (!udp_port_init(&channel->RF62X_sock))
     {
-        return FALSE;
+        goto unlock_global;
     }
 
     // Try open socket.
@@ -293,7 +257,7 @@ uint8_t RF62X_channel_init(RF62X_channel_t* channel, char *init_string)
         if (!udp_port_open(&channel->RF62X_sock, channel->host_udp_port,
                            channel->socket_timeout, FALSE))
         {
-            return FALSE;
+            goto unlock_global;
         }
     }else
     {
@@ -306,59 +270,69 @@ uint8_t RF62X_channel_init(RF62X_channel_t* channel, char *init_string)
             if (!udp_port_open(&channel->RF62X_sock, channel->dst_udp_port,
                                channel->socket_timeout, TRUE))
             {
-                return FALSE;
+                goto unlock_global;
             }
         }else
         {
-            return FALSE;
+            goto unlock_global;
         }
     }
 
-    // Parser initialization
+    // The parser may already own mutexes when initialization fails.
     if (!RF62X_parser_init(&channel->RF62X_parser, init_string))
-    {
-        return FALSE;
-    }
+        goto cleanup_parser;
 
-
-    // Allocate memory.
     channel->output_packet_data = calloc(channel->max_packet_size, sizeof (uint8_t));
+    if (channel->output_packet_data == NULL)
+        goto cleanup_parser;
 
-    // Start thread.
-    pthread_create(&channel->read_thread, NULL, read_thread_func, channel);
+    if (pthread_create(&channel->read_thread, NULL, read_thread_func, channel) != 0)
+    {
+        free(channel->output_packet_data);
+        channel->output_packet_data = NULL;
+        goto cleanup_parser;
+    }
 
     pthread_mutex_unlock(&channel->global_mutex);
     return TRUE;
+
+cleanup_parser:
+    RF62X_parser_cleanup(&channel->RF62X_parser);
+    udp_port_cleanup(&channel->RF62X_sock);
+unlock_global:
+    pthread_mutex_unlock(&channel->global_mutex);
+destroy_global:
+    pthread_mutex_destroy(&channel->global_mutex);
+destroy_output:
+    pthread_mutex_destroy(&channel->output_udpport_mutex);
+destroy_instance:
+    pthread_mutex_destroy(&channel->instance_mutex);
+    return FALSE;
 }
 
 
 uint8_t RF62X_channel_cleanup(RF62X_channel_t *channel)
 {
+    if (channel == NULL)
+        return FALSE;
+
+    // Only a successfully started reader retains the output buffer.
+    // Callers also clean up failed or already closed channels.
+    if (channel->output_packet_data == NULL)
+        return TRUE;
+
     channel->thread_stop_flag = TRUE;
-    int status;
-    status = pthread_join(channel->read_thread, NULL);
-    if(channel->output_packet_data != NULL)
-    {
-        free (channel->output_packet_data); channel->output_packet_data = NULL;
-    }
+    if (pthread_join(channel->read_thread, NULL) != 0)
+        return FALSE;
+
+    free(channel->output_packet_data);
+    channel->output_packet_data = NULL;
     RF62X_parser_cleanup(&channel->RF62X_parser);
     udp_port_cleanup(&channel->RF62X_sock);
-
-#ifdef _WIN32
-    if (channel->instance_mutex)
-        pthread_mutex_destroy(&channel->instance_mutex);
-    if (channel->output_udpport_mutex)
-        pthread_mutex_destroy(&channel->output_udpport_mutex);
-    if (channel->global_mutex)
-        pthread_mutex_destroy(&channel->global_mutex);
-#else
     pthread_mutex_destroy(&channel->instance_mutex);
     pthread_mutex_destroy(&channel->output_udpport_mutex);
     pthread_mutex_destroy(&channel->global_mutex);
-#endif
-    if (status != 0)
-        return FALSE;
-    else return TRUE;
+    return TRUE;
 }
 
 
@@ -398,6 +372,7 @@ uint8_t RF62X_channel_opt_set(RF62X_channel_t* channel, char *opt_name, char *va
         string_to_uint32(val, &channel->max_data_size);
         return TRUE;
     }
+    return FALSE;
 }
 
 bool timespec_compar(struct timespec a, struct timespec b)
