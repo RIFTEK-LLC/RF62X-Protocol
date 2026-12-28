@@ -39,7 +39,7 @@ typedef int SOCKET;
 
 char *RF62X_channel_version()
 {
-    char* version = "2.3.3";
+    char* version = "2.4.1";
     return version;
 }
 
