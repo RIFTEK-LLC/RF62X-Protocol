@@ -1973,6 +1973,9 @@ uint8_t RF62X_parser_cleanup(RF62X_parser_t *parser)
         pthread_mutex_destroy(&parser->output_msg_buff_mutex);
 
 #else
+    pthread_cond_destroy(&parser->input_data_cond_var);
+    pthread_cond_destroy(&parser->input_wait_confirm_cond_var);
+    pthread_mutex_destroy(&parser->instance_mutex);
     pthread_mutex_destroy(&parser->input_data_cond_var_mutex);
     pthread_mutex_destroy(&parser->input_wait_confirm_var_mutex);
     pthread_mutex_destroy(&parser->input_msg_buff_mutex);
